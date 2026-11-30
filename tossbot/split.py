@@ -52,6 +52,10 @@ class SplitConfig:
     gap_pct: float = 2.5  # 재진입 뒤 새 간격 = 새 시작가 x N %
     reentry_drop: float = 2.0  # 모든 차수 익절 뒤 고점 -N% 에서 재진입
     reentry: bool = True  # false = 모든 차수가 팔리면 끝 (재진입 안 함)
+    # (평가손익 + 확정수익) / 보유 원가 가 N% 이상이면 1~keep 차를 빼고 전량 시장가 매도 (0 = 끔, 2026-11-30 사용자 결정 20%)
+    # 확정수익은 마지막 전량 매도 뒤부터 센 것 (같은 수익으로 다시 팔지 않게)
+    exit_pct: float = 0.0
+    exit_keep: int = 1
 
     @classmethod
     def from_env(cls) -> "SplitConfig":
@@ -72,6 +76,8 @@ class SplitConfig:
             gap_pct=num("SPLIT_GAP_PCT", "gap_pct"),
             reentry_drop=num("SPLIT_REENTRY_DROP", "reentry_drop"),
             reentry=_bool(os.environ.get("SPLIT_REENTRY"), cls.reentry),
+            exit_pct=num("SPLIT_EXIT_PCT", "exit_pct"),
+            exit_keep=num("SPLIT_EXIT_KEEP", "exit_keep", int),
         )
 
 
@@ -98,6 +104,8 @@ class SplitState:
     peak: float = 0.0  # 모든 차수가 팔린 뒤 고점 (재진입 기준)
     paused: str = ""  # 비어 있지 않으면 새 주문을 내지 않음 (이유)
     realized: float = 0.0  # 실현 손익 합계 (수수료 전)
+    exit_base: float = 0.0  # 마지막 전량 매도 때의 realized (전량 매도 판단은 그 뒤 확정수익만 셈)
+    exit_order: dict | None = None  # 전량 시장가 매도 {"id", "lots": [[level, qty], ...]}
     history: list[dict] = field(default_factory=list)
 
 
@@ -273,7 +281,7 @@ class SplitTrader:
     # ------------------------------------------------------------- orders
     def sync(self, now: datetime) -> bool:
         """걸어 둔 주문의 체결·취소를 반영. 상태가 바뀌었으면 True."""
-        changed = False
+        changed = self.sync_exit(now)
         for key in ("buy_order", "sell_order"):
             o = getattr(self.st, key)
             if not o:
@@ -322,6 +330,87 @@ class SplitTrader:
             setattr(self.st, key, None)
             changed = True
         return changed
+
+    def sync_exit(self, now: datetime) -> bool:
+        """전량 시장가 매도 체결 반영: 체결 수량을 낮은 차수(나중에 산 차수)부터 나눠 기록."""
+        o = self.st.exit_order
+        if not o:
+            return False
+        info = self.broker.order_status(o["id"])
+        status = info.get("status", "")
+        if status not in GONE_STATUSES and hasattr(self.broker, "closed_order"):
+            try:
+                closed = self.broker.closed_order(o["id"], self.st.symbol)
+            except Exception:  # noqa: BLE001
+                closed = None
+            if closed:
+                info, status = closed, closed.get("status", "")
+        if status not in GONE_STATUSES:
+            return False
+        ex = info.get("execution") or {}
+        filled = int(Decimal(str(ex.get("filledQuantity") or 0)))
+        total = sum(q for _, q in o["lots"])
+        if status == "FILLED" and not filled:
+            filled = total
+        avg = float(Decimal(str(ex.get("averageFilledPrice") or 0)) or self.broker.last_prices([self.st.symbol])[self.st.symbol])
+        left = filled
+        for level, qty in sorted(o["lots"], key=lambda x: -x[0]):
+            if left <= 0:
+                break
+            lot = self.lot(level)
+            q = min(qty, lot.qty, left)
+            if q <= 0:
+                continue
+            pnl = (avg - lot.cost) * q
+            self.st.realized += pnl
+            lot.qty -= q
+            if lot.qty <= 0:
+                lot.qty, lot.cost = 0, 0.0
+            left -= q
+            self.log_trade(now, "SELL", lot, q, avg, pnl)
+        if filled:
+            self.st.history[-1]["note"] = "전량 매도 (평가+확정 수익 목표)"
+        self.st.exit_base = self.st.realized
+        log.info("스플릿 %s 전량 매도 %d주 @ %s 끝 (%s)", self.st.symbol, filled, f"{avg:,.0f}", status)
+        self.st.exit_order = None
+        return True
+
+    def exit_ratio(self, price: float) -> float | None:
+        """(평가손익 + 마지막 전량 매도 뒤 확정수익) / 보유 원가 x 100."""
+        cost = sum(x.cost * x.qty for x in self.held())
+        if cost <= 0:
+            return None
+        return (price * self.held_qty() - cost + self.st.realized - self.st.exit_base) / cost * 100
+
+    def check_exit(self, now: datetime) -> bool:
+        """목표에 닿으면 걸어 둔 주문을 취소하고 1~keep 차를 뺀 나머지를 시장가로 팖. 이번 확인을 여기서 끝내면 True."""
+        if self.st.exit_order:
+            return True
+        if self.cfg.exit_pct <= 0:
+            return False
+        sell = [x for x in self.held() if x.level > self.cfg.exit_keep]
+        if not sell:
+            return False
+        price = float(self.broker.last_prices([self.st.symbol])[self.st.symbol])
+        r = self.exit_ratio(price)
+        if r is None or r < self.cfg.exit_pct:
+            return False
+        for key in ("buy_order", "sell_order"):
+            self.cancel(key)
+        if self.sync(now):
+            self.store.save(self.st)
+        if self.st.buy_order or self.st.sell_order:
+            return True  # 취소가 아직 반영 안 됨 → 다음 확인 때
+        sell = [x for x in self.held() if x.level > self.cfg.exit_keep]
+        if not sell:
+            return False
+        qty = sum(x.qty for x in sell)
+        oid = self.broker.sell_market(self.st.symbol, qty)
+        self.st.exit_order = {"id": oid, "lots": [[x.level, x.qty] for x in sell], "ratio": round(r, 2)}
+        log.warning("스플릿 %s 평가+확정 수익 %+.1f%% ≥ %g%% → %d차 빼고 %d주 시장가 매도", self.st.symbol, r,
+                    self.cfg.exit_pct, self.cfg.exit_keep, qty)
+        self.store.save(self.st)
+        return True
 
     @staticmethod
     def expired_day_order(info: dict, now: datetime) -> bool:
@@ -405,6 +494,8 @@ class SplitTrader:
                             self.st.symbol, self.st.paused, self.store.path.name)
                 self.store.save(self.st)
                 return
+        if self.check_exit(now):
+            return
         stale = self.stale()
         if stale:  # 걸어 둔 주문이 지금 원하는 차수와 다르면 취소하고 결과를 반영한 뒤 새로 냄
             for key in stale:
@@ -509,6 +600,9 @@ class SplitTrader:
                 mark = f"  ← 익절 주문 {st.sell_order['price']:,}"
             lines.append(f"  {x.level:2d}차 {x.price:>8,}  {'보유 ' + str(x.qty) + '주' if x.qty else '-':<8} "
                          f"익절가 {self.sell_price(x):,}{mark}")
+        if self.cfg.exit_pct > 0:
+            lines.append(f"  (평가손익 + 확정수익 {st.realized - st.exit_base:+,.0f}원) / 보유 원가 ≥ {self.cfg.exit_pct:g}% 면 "
+                         f"1~{self.cfg.exit_keep}차 빼고 전량 시장가 매도")
         if not self.held() and self.cfg.reentry:
             lines.append(f"  재진입 대기: 고점 {st.peak:,.0f} -{self.cfg.reentry_drop:g}%")
         return "\n".join(lines)

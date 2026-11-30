@@ -51,6 +51,13 @@ class FakeBroker:
                 o["status"] = "FILLED"
                 o["execution"] = {"filledQuantity": str(o["qty"]), "averageFilledPrice": str(o["price"])}
 
+    def sell_market(self, symbol, qty):
+        self.n += 1
+        oid = f"m{self.n}"
+        self.orders[oid] = {"side": "SELL", "qty": qty, "price": self.price, "status": "FILLED",
+                            "execution": {"filledQuantity": str(qty), "averageFilledPrice": str(self.price)}}
+        return oid
+
     def order_status(self, oid):
         self.fill()
         return self.orders[oid]
@@ -204,6 +211,27 @@ class SplitTest(unittest.TestCase):
         self.assertEqual(self.broker.pending(), [("BUY", 12290)])
         self.step(12790)                                       # 9차 익절 12,550 x 1.02 = 12,801 → 12,810
         self.assertEqual(self.broker.pending(), [("SELL", 12810)])
+
+    def test_exit_all_but_first_at_target(self):
+        """(평가손익 + 확정수익) / 원가 ≥ 20% 면 1차만 남기고 전량 시장가 매도 (2026-11-30 사용자 결정)."""
+        t = SplitTrader(SplitConfig(enabled=True, exit_pct=20, exit_keep=1), self.broker,
+                        SplitStore(Path(self.dir.name) / "s_exit.json"))
+        self.t = t
+        from tossbot.split import repct
+        repct(t.st, 1.2, 40, 1, 10)   # 1차는 +10% 장기 보유
+        self.assertAlmostEqual(t.exit_ratio(16900), (16900 * 8 - 113400) / 113400 * 100)   # +19.2% 아직
+        t.st.realized = 1000      # 확정수익도 더함: (135,200 - 113,400 + 1,000) / 113,400 = +20.1%
+        self.assertGreater(t.exit_ratio(16900), 20)
+        self.step(17000)   # 갭상승: (136,000 - 113,400 + 1,000) / 113,400 = +20.8% → 익절 주문 대신 2~8차 7주 시장가
+        self.step(17000)   # 1차는 남김 (익절 17,100 은 아직)
+        self.assertEqual([x.qty for x in t.st.lots[:8]], [1, 0, 0, 0, 0, 0, 0, 0])
+        self.assertAlmostEqual(t.st.realized, 1000 + sum(17000 - (15540 - 390 * k) for k in range(1, 8)))
+        self.assertIsNone(t.st.exit_order)
+        self.step(15100)   # 2차 다시 삼 — 앞 확정수익은 다시 세지 않아 바로 팔지 않음
+        self.step(15100)
+        self.assertEqual(t.lot(2).qty, 1)
+        self.assertEqual([o for o in self.broker.orders.values() if o["status"] == "PENDING" and o["side"] == "SELL"
+                          and o["qty"] > 1], [])
 
     def test_skip_buy_when_cash_short(self):
         self.broker.cash = 5000

@@ -9,7 +9,7 @@
     python -m tossbot sell 종목코드  # 봇 보유 종목 중 그 종목만 즉시 매도 (봇이 켜져 있으면 봇에게 맡김)
     python -m tossbot split        # 스플릿 매매(SPLIT_*) 현황, `split resume` = 멈춤 풀기,
                                    #   `split regap 150` = 보유 차수 아래를 새 간격으로 (봇을 끄고)
-                                   #   `split repct 2 4 10` = 간격 2%·익절 +2%, 1~4차 익절 +10% (봇을 끄고)
+                                   #   `split repct 1.2 4 10` = 간격·익절 1.2%, 1~4차 익절 +10% (봇을 끄고)
                                    #   정규장 = 시장가, 넥스트레이드 프리·애프터마켓 = 현재가보다 조금 낮은 지정가
 """
 from __future__ import annotations

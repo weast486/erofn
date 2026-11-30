@@ -182,6 +182,29 @@ class SplitTest(unittest.TestCase):
         self.step(12800)  # 9차 익절(+150 = 12,810)이 더 가까움
         self.assertEqual(self.broker.pending(), [("SELL", 12810)])
 
+    def test_repct_two_percent_and_long_hold(self):
+        """간격·익절 2%, 1~4차는 익절 +10% (2026-11-30 사용자 결정). 걸려 있던 옛 가격 주문은 새 가격으로 바뀜."""
+        from tossbot.split import repct
+        self.step(12795)
+        self.assertEqual(self.broker.pending(), [("BUY", 12420)])   # 옛 9차 (390원 간격)
+        n = repct(self.t.st, 2, 40, 4, 10)
+        lots = self.t.st.lots
+        self.assertEqual([x.price for x in lots[7:10]], [12810, 12550, 12290])   # 직전 차수 -2% (호가 내림)
+        self.assertEqual(n, len(lots) - 8)
+        self.assertEqual(len(lots), 40)
+        self.assertEqual(self.t.sell_price(lots[0]), 17100)    # 15,540 x 1.10 (호가 올림)
+        self.assertEqual(self.t.sell_price(lots[3]), 15810)    # 14,370 x 1.10
+        self.assertEqual(self.t.sell_price(lots[4]), 14260)    # 13,980 x 1.02
+        self.assertEqual(self.t.sell_price(lots[7]), 13070)    # 12,810 x 1.02
+        self.step(12795)                                       # 옛 주문 취소
+        self.step(12795)
+        self.assertEqual(self.broker.pending(), [("BUY", 12550)])
+        self.step(12540)                                       # 9차 체결
+        self.step(12540)
+        self.assertEqual(self.broker.pending(), [("BUY", 12290)])
+        self.step(12790)                                       # 9차 익절 12,550 x 1.02 = 12,801 → 12,810
+        self.assertEqual(self.broker.pending(), [("SELL", 12810)])
+
     def test_skip_buy_when_cash_short(self):
         self.broker.cash = 5000
         self.step(12795)

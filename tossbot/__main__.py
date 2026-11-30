@@ -9,6 +9,7 @@
     python -m tossbot sell 종목코드  # 봇 보유 종목 중 그 종목만 즉시 매도 (봇이 켜져 있으면 봇에게 맡김)
     python -m tossbot split        # 스플릿 매매(SPLIT_*) 현황, `split resume` = 멈춤 풀기,
                                    #   `split regap 150` = 보유 차수 아래를 새 간격으로 (봇을 끄고)
+                                   #   `split repct 2 4 10` = 간격 2%·익절 +2%, 1~4차 익절 +10% (봇을 끄고)
                                    #   정규장 = 시장가, 넥스트레이드 프리·애프터마켓 = 현재가보다 조금 낮은 지정가
 """
 from __future__ import annotations
@@ -297,6 +298,18 @@ def cmd_split(cfg: Config, _c, strategy: PullbackStrategy, args: list[str]) -> N
         n = regap(trader.st, int(args[1]))
         trader.store.save(trader.st)
         print(f"보유 차수 아래 {n}개 차수를 간격 {int(args[1]):,}원으로 다시 만들었습니다 (보유 차수의 익절 폭은 그대로).")
+    if args[:1] == ["repct"] and len(args) in (2, 4):
+        from .split import repct
+        alive = Path(cfg.state_dir) / ALIVE_FILE
+        if alive.exists() and time.time() - alive.stat().st_mtime < ALIVE_MAX_AGE:
+            print("토스 봇이 켜져 있습니다. 봇 창을 닫고 다시 실행해 주세요 (켜진 봇이 옛 차수로 덮어씀).")
+            return
+        step = float(args[1])
+        hold_n, hold_tp = (int(args[2]), float(args[3])) if len(args) == 4 else (0, 0.0)
+        n = repct(trader.st, step, max(SplitConfig.from_env().levels, len(trader.st.lots)), hold_n, hold_tp)
+        trader.store.save(trader.st)
+        print(f"차수 간격을 {step:g}% 로 바꿨습니다: 보유 차수 아래 {n}개 차수를 다시 만들고, 익절은 "
+              + (f"1~{hold_n}차 +{hold_tp:g}%, 나머지 " if hold_n else "") + f"+{step:g}% (차수 가격 기준).")
     if args[:1] == ["resume"]:
         trader.st.paused = ""
         trader.store.save(trader.st)

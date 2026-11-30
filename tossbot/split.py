@@ -82,6 +82,7 @@ class Lot:
     qty: int = 0  # 보유 수량 (0 = 안 삼)
     cost: float = 0.0  # 실제 평균 체결가 (기록용)
     gap: int = 0  # 이 차수의 익절 폭(원), 0 = 상태의 gap (간격을 바꾸기 전에 만든 차수는 원래 폭 유지)
+    tp_pct: float = 0.0  # 이 차수의 익절 = 차수 가격 x (1 + N%) (0 = 위 gap 원, 2026-11-30 % 간격)
 
 
 @dataclass
@@ -89,6 +90,7 @@ class SplitState:
     symbol: str
     start: int = 0
     gap: int = 0
+    step_pct: float = 0.0  # 0 보다 크면 차수 간격이 원이 아니라 직전 차수 가격의 N % (2026-11-30)
     cycle: int = 1
     lots: list[Lot] = field(default_factory=list)
     buy_order: dict | None = None  # {"id", "level", "price", "qty"}
@@ -123,6 +125,41 @@ def make_lots(start: int, gap: int, levels: int, first_level: int = 1) -> list[L
             for k in range(levels - first_level + 1) if start - gap * k > 0]
 
 
+def make_lots_pct(start: int, step_pct: float, levels: int, first_level: int = 1) -> list[Lot]:
+    """first_level 차부터 levels 차까지 start 에서 직전 차수의 step_pct % 씩 내려가는 차수 (호가 단위 내림, 익절도 +step_pct %)."""
+    out, p = [], start
+    for k in range(levels - first_level + 1):
+        if p <= 0:
+            break
+        out.append(Lot(level=first_level + k, price=p, tp_pct=step_pct))
+        nxt = round_down_to_tick(p * (1 - step_pct / 100))
+        p = min(nxt, p - tick_size(p))   # 값이 작아도 적어도 한 호가는 내려감
+    return out
+
+
+def repct(st: SplitState, step_pct: float, levels: int, hold_levels: int = 0, hold_tp_pct: float = 0.0) -> int:
+    """차수 간격을 % 로 바꾼다 (2026-11-30 사용자 결정): 보유 중 가장 낮은 차수까지는 그대로 두고 익절만
+    1~hold_levels 차 = 차수 가격 +hold_tp_pct %, 나머지 = +step_pct % 로 바꾸고, 그 아래 안 산 차수를
+    직전 차수 가격의 step_pct % 씩 다시 만든다. 다시 만든 차수 수를 돌려줌 (걸어 둔 주문은 다음 확인 때 바뀜)."""
+    held = [x for x in st.lots if x.qty > 0]
+    keep = st.lots[: max(x.level for x in held)] if held else []
+    for x in keep:
+        x.tp_pct = hold_tp_pct if x.level <= hold_levels and hold_tp_pct > 0 else step_pct
+    if keep:
+        base = keep[-1].price
+        first = round_down_to_tick(base * (1 - step_pct / 100))
+        first = min(first, base - tick_size(base))
+    else:
+        first = st.start
+    new = make_lots_pct(first, step_pct, levels, len(keep) + 1)
+    for x in new:
+        if x.level <= hold_levels and hold_tp_pct > 0:
+            x.tp_pct = hold_tp_pct
+    st.lots = keep + new
+    st.step_pct = step_pct
+    return len(new)
+
+
 def regap(st: SplitState, new_gap: int) -> int:
     """보유 중 가장 낮은 차수 아래의 안 산 차수를 new_gap 간격으로 다시 만든다 (보유 차수는 원래 익절 폭 유지).
     다시 만든 차수 수를 돌려줌. 걸어 둔 매수 주문은 다음 확인 때 새 차수로 바뀜."""
@@ -152,7 +189,12 @@ class SplitTrader:
             log.info("스플릿 %s 새 상태: 1차 %s원, 간격 %s원, %d차수 x %d주, 이미 산 차수 %d",
                      cfg.symbol, f"{cfg.start:,}", f"{cfg.gap:,}", cfg.levels, cfg.qty, cfg.init_held)
         if cfg.levels > len(st.lots) and st.lots:  # SPLIT_LEVELS 를 늘리면 마지막 차수 아래로 같은 간격 차수를 덧붙임
-            more = make_lots(st.lots[-1].price - st.gap, st.gap, cfg.levels, len(st.lots) + 1)
+            if st.step_pct > 0:
+                last = st.lots[-1].price
+                more = make_lots_pct(min(round_down_to_tick(last * (1 - st.step_pct / 100)), last - tick_size(last)),
+                                     st.step_pct, cfg.levels, len(st.lots) + 1)
+            else:
+                more = make_lots(st.lots[-1].price - st.gap, st.gap, cfg.levels, len(st.lots) + 1)
             if more:
                 st.lots += more
                 store.save(st)
@@ -200,10 +242,11 @@ class SplitTrader:
         buy, sell = self.desired()
         out = []
         o = self.st.buy_order
-        if o and (o.get("reentry") or buy is None or o["level"] != buy.level):
+        # 가격까지 비교: 간격·익절 % 를 바꾸면 같은 차수라도 주문 가격이 달라짐 (2026-11-30)
+        if o and (o.get("reentry") or buy is None or o["level"] != buy.level or o["price"] != buy.price):
             out.append("buy_order")
         o = self.st.sell_order
-        if o and (sell is None or o["level"] != sell.level):
+        if o and (sell is None or o["level"] != sell.level or o["price"] != self.sell_price(sell)):
             out.append("sell_order")
         return out
 
@@ -214,6 +257,8 @@ class SplitTrader:
         return int(self.cfg.budget // price) if self.cfg.budget > 0 else self.cfg.qty
 
     def sell_price(self, lot: Lot) -> int:
+        if lot.tp_pct > 0:
+            return round_up_to_tick(lot.price * (1 + lot.tp_pct / 100))
         return round_up_to_tick(lot.price + (lot.gap or self.st.gap))
 
     def log_trade(self, now: datetime, side: str, lot: Lot, qty: int, price: float, pnl: float | None = None) -> None:
@@ -421,7 +466,7 @@ class SplitTrader:
             return "buy_order"
         if d_sell <= 0:
             return "sell_order"
-        margin = self.st.gap / 4
+        margin = (buy.price * self.st.step_pct / 100 if self.st.step_pct > 0 else self.st.gap) / 4
         if cur == "sell_order":
             return "buy_order" if d_buy + margin < d_sell else "sell_order"
         if cur == "buy_order":

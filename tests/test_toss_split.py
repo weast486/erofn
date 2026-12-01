@@ -233,6 +233,17 @@ class SplitTest(unittest.TestCase):
         self.assertEqual([o for o in self.broker.orders.values() if o["status"] == "PENDING" and o["side"] == "SELL"
                           and o["qty"] > 1], [])
 
+    def test_exit_fixed_base_amount(self):
+        """기준을 고정 금액으로: (평가손익 + 확정수익) / 100만원 ≥ 20% (2026-12-01 사용자 결정)."""
+        t = SplitTrader(SplitConfig(enabled=True, exit_pct=20, exit_keep=1, exit_base_amount=1_000_000), self.broker,
+                        SplitStore(Path(self.dir.name) / "s_exit2.json"))
+        from tossbot.split import repct
+        repct(t.st, 1.2, 40, 1, 10)
+        self.assertAlmostEqual(t.exit_ratio(17000), (17000 * 8 - 113400) / 1_000_000 * 100)  # +2.3% 원가 기준이면 +19.9%
+        t.st.realized = 190_000
+        self.assertLess(t.exit_ratio(15000), 20)       # 6,600 + 190,000 = 19.7%
+        self.assertGreaterEqual(t.exit_ratio(17000), 20)  # 22,600 + 190,000 = 21.3%
+
     def test_skip_buy_when_cash_short(self):
         self.broker.cash = 5000
         self.step(12795)

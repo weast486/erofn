@@ -56,6 +56,8 @@ class SplitConfig:
     # 확정수익은 마지막 전량 매도 뒤부터 센 것 (같은 수익으로 다시 팔지 않게)
     exit_pct: float = 0.0
     exit_keep: int = 1
+    # > 0 이면 분모를 보유 원가 대신 이 고정 금액(원)으로 (2026-12-01 사용자 결정 100만원 → 20% = 20만원)
+    exit_base_amount: float = 0.0
 
     @classmethod
     def from_env(cls) -> "SplitConfig":
@@ -78,6 +80,7 @@ class SplitConfig:
             reentry=_bool(os.environ.get("SPLIT_REENTRY"), cls.reentry),
             exit_pct=num("SPLIT_EXIT_PCT", "exit_pct"),
             exit_keep=num("SPLIT_EXIT_KEEP", "exit_keep", int),
+            exit_base_amount=num("SPLIT_EXIT_BASE_AMOUNT", "exit_base_amount"),
         )
 
 
@@ -376,11 +379,12 @@ class SplitTrader:
         return True
 
     def exit_ratio(self, price: float) -> float | None:
-        """(평가손익 + 마지막 전량 매도 뒤 확정수익) / 보유 원가 x 100."""
+        """(평가손익 + 마지막 전량 매도 뒤 확정수익) / 기준 x 100. 기준 = SPLIT_EXIT_BASE_AMOUNT(> 0) 또는 보유 원가."""
         cost = sum(x.cost * x.qty for x in self.held())
         if cost <= 0:
             return None
-        return (price * self.held_qty() - cost + self.st.realized - self.st.exit_base) / cost * 100
+        base = self.cfg.exit_base_amount if self.cfg.exit_base_amount > 0 else cost
+        return (price * self.held_qty() - cost + self.st.realized - self.st.exit_base) / base * 100
 
     def check_exit(self, now: datetime) -> bool:
         """목표에 닿으면 걸어 둔 주문을 취소하고 1~keep 차를 뺀 나머지를 시장가로 팖. 이번 확인을 여기서 끝내면 True."""
@@ -601,7 +605,8 @@ class SplitTrader:
             lines.append(f"  {x.level:2d}차 {x.price:>8,}  {'보유 ' + str(x.qty) + '주' if x.qty else '-':<8} "
                          f"익절가 {self.sell_price(x):,}{mark}")
         if self.cfg.exit_pct > 0:
-            lines.append(f"  (평가손익 + 확정수익 {st.realized - st.exit_base:+,.0f}원) / 보유 원가 ≥ {self.cfg.exit_pct:g}% 면 "
+            base = f"{self.cfg.exit_base_amount:,.0f}원" if self.cfg.exit_base_amount > 0 else "보유 원가"
+            lines.append(f"  (평가손익 + 확정수익 {st.realized - st.exit_base:+,.0f}원) / {base} ≥ {self.cfg.exit_pct:g}% 면 "
                          f"1~{self.cfg.exit_keep}차 빼고 전량 시장가 매도")
         if not self.held() and self.cfg.reentry:
             lines.append(f"  재진입 대기: 고점 {st.peak:,.0f} -{self.cfg.reentry_drop:g}%")

@@ -659,8 +659,190 @@ def toss_split_section(links: bool = False) -> tuple[str, str, dict]:
                      live, summary, body), ("실전" if live else "드라이런"), acct
 
 
+# ------------------------------------------------------------------ 토스 달러 환전 스플릿 (수동)
+# 2026-12-07 사용자 결정: 토스뱅크 외화통장 원 → 달러 환전을 손으로 하는 스플릿 (자동 주문 없음).
+# 6원 간격·칸마다 2달러·매수 환율 +6원 익절·손절 없음. 기존 29.58달러(실제 평균 1,351.49원)는 1,318~1,402원 15칸.
+# 체결되면 이 페이지의 버튼으로 직접 체크 → state/usd_split.json (계획 전체는 reports/usd_split_plan.md)
+USD_FILE = ROOT / "state" / "usd_split.json"
+USD_GAP = 6
+
+
+USD_RATE_FILE = ROOT / "state" / "usd_rate.json"
+USD_RATE_EVERY = 60  # 환율을 다시 조회하는 최소 간격(초)
+
+
+def usd_rate() -> dict:
+    """원/달러 환율 (야후 KRW=X, 조회만). 60초 안에 다시 부르면 파일에 남긴 값을 씀. 실패하면 마지막 값 + error."""
+    old = read_json(USD_RATE_FILE) or {}
+    if old.get("rate") and datetime.now().timestamp() - float(old.get("fetched") or 0) < USD_RATE_EVERY:
+        return old
+    try:
+        import urllib.request
+        req = urllib.request.Request("https://query1.finance.yahoo.com/v8/finance/chart/KRW=X?range=1d&interval=1m",
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            meta = json.load(r)["chart"]["result"][0]["meta"]
+        new = {"rate": float(meta["regularMarketPrice"]), "at": int(meta.get("regularMarketTime") or 0),
+               "prev": meta.get("previousClose"), "high": meta.get("regularMarketDayHigh"),
+               "low": meta.get("regularMarketDayLow"), "fetched": datetime.now().timestamp()}
+        USD_RATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        USD_RATE_FILE.write_text(json.dumps(new), encoding="utf-8")
+        return new
+    except Exception as exc:  # noqa: BLE001 — 조회 실패해도 페이지는 만듦
+        return dict(old, error=type(exc).__name__)
+
+
+def usd_plan() -> list[dict]:
+    lots = [{"name": f"기존 {i}", "price": 1318 + USD_GAP * (i - 1), "usd": 1.58 if i == 15 else 2.0, "held": True}
+            for i in range(15, 0, -1)]
+    lots += [{"name": f"{k}차", "price": 1312 - USD_GAP * (k - 1), "usd": 2.0, "held": False} for k in range(1, 36)]
+    return lots
+
+
+def usd_state() -> dict:
+    st = read_json(USD_FILE)
+    if not st or not st.get("lots"):
+        st = {"lots": usd_plan(), "history": [], "real_avg_existing": 1351.49}
+    return st
+
+
+def usd_save(st: dict) -> None:
+    USD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = USD_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(USD_FILE)
+
+
+def usd_action(action: str, idx: int | None = None) -> str:
+    """status_server 가 부름: 'fill' = 그 칸 체결 체크(보유 ↔ 빈 칸), 'undo' = 마지막 기록 되돌리기."""
+    st = usd_state()
+    lots, hist = st["lots"], st.setdefault("history", [])
+    now = datetime.now().isoformat(timespec="seconds")
+    if action == "undo":
+        if not hist:
+            return "되돌릴 기록이 없습니다."
+        h = hist.pop()
+        lots[h["idx"]]["held"] = h["side"] == "SELL"  # 산 기록을 지우면 빈 칸, 판 기록을 지우면 다시 보유
+        usd_save(st)
+        return f'{h["name"]} {"매수" if h["side"] == "BUY" else "매도"} 기록을 지웠습니다.'
+    if idx is None or not 0 <= idx < len(lots):
+        return "칸을 찾지 못했습니다."
+    lot = lots[idx]
+    if lot["held"]:
+        pnl = round(lot["usd"] * USD_GAP, 2)
+        hist.append({"at": now, "idx": idx, "name": lot["name"], "side": "SELL", "price": lot["price"] + USD_GAP,
+                     "usd": lot["usd"], "pnl": pnl})
+        lot["held"] = False
+        msg = f'{lot["name"]} {lot["usd"]:g}달러를 {lot["price"] + USD_GAP:,}원에 판 것으로 기록했습니다 (+{pnl:,.0f}원).'
+    else:
+        hist.append({"at": now, "idx": idx, "name": lot["name"], "side": "BUY", "price": lot["price"], "usd": lot["usd"]})
+        lot["held"] = True
+        msg = f'{lot["name"]} {lot["usd"]:g}달러를 {lot["price"]:,}원에 산 것으로 기록했습니다.'
+    usd_save(st)
+    return msg
+
+
+def usd_section(links: bool = False, edit: bool = False) -> tuple[str, str, dict]:
+    st = usd_state()
+    lots, hist = st["lots"], st.get("history") or []
+    held = [i for i, x in enumerate(lots) if x["held"]]
+    usd = sum(lots[i]["usd"] for i in held)
+    cost = sum(lots[i]["usd"] * lots[i]["price"] for i in held)
+    sells = [h for h in hist if h["side"] == "SELL"]
+    realized = sum(float(h.get("pnl") or 0) for h in sells)
+    low = max(held) if held else None  # 가장 낮은 보유 칸 (목록이 높은 환율부터라 번호가 클수록 낮음)
+    nxt = (low + 1) if low is not None else None
+    if nxt is None:  # 보유가 없으면 맨 위 빈 칸부터
+        nxt = 0
+    buy_txt = (f'{lots[nxt]["name"]} {lots[nxt]["price"]:,}원에 {lots[nxt]["usd"]:g}달러 매수'
+               if nxt is not None and nxt < len(lots) else "모든 칸 보유 — 매수 없음")
+    sell_txt = (f'{lots[low]["name"]} {lots[low]["usd"]:g}달러를 {lots[low]["price"] + USD_GAP:,}원에 매도'
+                if low is not None else "보유 없음 — 매도 없음")
+
+    rows = []
+    for i, x in enumerate(lots):
+        mark = ""
+        if i == nxt and not x["held"]:
+            mark = ' <span class="tag">오늘 매수 주문</span>'
+        elif i == low:
+            mark = ' <span class="tag">오늘 매도 주문</span>'
+        btn = ""
+        if edit:
+            label = "팔림 체크" if x["held"] else "삼 체크"
+            btn = (f'<td><button type="button" class="sellbtn" data-usd="{i}" data-name="{esc(x["name"])}" '
+                   f'data-held="{1 if x["held"] else 0}" data-price="{x["price"] + USD_GAP if x["held"] else x["price"]}" '
+                   f'data-amt="{x["usd"]:g}">{label}</button></td>')
+        rows.append(
+            f'<tr><th scope="row">{esc(x["name"])}</th><td class="num">{x["price"]:,}</td><td class="num">{x["usd"]:g}</td>'
+            f'<td class="num">{x["price"] + USD_GAP:,}</td>'
+            f'<td>{"보유" if x["held"] else "빈 칸"}{mark}</td>{btn}</tr>')
+    hist_rows = [
+        f'<tr><th scope="row">{short_dt(h["at"])}</th><td>{"매수" if h["side"] == "BUY" else "매도"}</td>'
+        f'<td>{esc(h["name"])}</td><td class="num">{h["price"]:,}</td><td class="num">{h["usd"]:g}</td>'
+        f'<td class="num {tone(float(h.get("pnl") or 0))}">{signed(float(h["pnl"])) if h.get("pnl") is not None else "-"}</td></tr>'
+        for h in reversed(hist)]
+    avg = cost / usd if usd else 0.0
+    fx = usd_rate()
+    rate = float(fx.get("rate") or 0)
+    unreal = usd * rate - cost if rate else 0.0
+    real_cost = cost  # 기존 15칸은 칸 평균(약 1,360원)보다 실제 평균(1,351.49원)이 낮음 → 실제 원가로 바꿔 계산
+    ex_usd = sum(lots[i]["usd"] for i in held if lots[i]["name"].startswith("기존"))
+    if ex_usd:
+        ex_cost = sum(lots[i]["usd"] * lots[i]["price"] for i in held if lots[i]["name"].startswith("기존"))
+        real_cost = cost - ex_cost + ex_usd * float(st.get("real_avg_existing") or 1351.49)
+    real_unreal = usd * rate - real_cost if rate else 0.0
+    if rate:
+        at = datetime.fromtimestamp(fx["at"]).strftime("%m-%d %H:%M") if fx.get("at") else "-"
+        chg = (rate / float(fx["prev"]) - 1) * 100 if fx.get("prev") else None
+        rate_sub = (f'{at} 야후 기준' + (f' · 전일 대비 {signed(chg, "%", 2)}' if chg is not None else "")
+                    + (f' · 오늘 {float(fx["low"]):,.1f} ~ {float(fx["high"]):,.1f}' if fx.get("low") and fx.get("high") else "")
+                    + (" · 조회 실패, 마지막 값" if fx.get("error") else ""))
+    else:
+        rate_sub = "조회 실패"
+
+    def gap(target: float, side: str) -> str:
+        if not rate:
+            return ""
+        d = rate - target if side == "buy" else target - rate
+        return " · 지금 닿음" if d <= 0 else f" · {d:,.1f}원 남음"
+    if nxt is not None and nxt < len(lots):
+        buy_txt += gap(lots[nxt]["price"], "buy")
+    if low is not None:
+        sell_txt += gap(lots[low]["price"] + USD_GAP, "sell")
+    summary = (
+        '<dl class="facts">'
+        f'<div><dt>지금 환율</dt><dd>{f"{rate:,.2f}원" if rate else "-"}<small>{esc(rate_sub)}</small></dd></div>'
+        f'<div><dt>오늘 걸어 둘 매수</dt><dd style="font-size:15px">{esc(buy_txt)}</dd></div>'
+        f'<div><dt>오늘 걸어 둘 매도</dt><dd style="font-size:15px">{esc(sell_txt)}</dd></div>'
+        f'<div><dt>보유</dt><dd>{usd:,.2f}달러<small>{len(held)}칸 · 칸 평균 {avg:,.1f}원 · 원가 {won(cost)}원</small></dd></div>'
+        f'<div><dt>확정 수익</dt><dd class="{tone(realized)}">{signed(realized)}원<small>익절 {len(sells)}번 · 수수료 없음</small></dd></div>'
+        f'<div><dt>평가손익</dt><dd class="{tone(real_unreal)}">{signed(real_unreal) + "원" if rate else "-"}'
+        f'<small>실제 원가 기준 · 칸 기준 {signed(unreal)}원</small></dd></div>'
+        f'<div><dt>합계</dt><dd class="{tone(realized + real_unreal)}">{signed(realized + real_unreal) + "원" if rate else "-"}<small>확정 + 평가</small></dd></div>'
+        + '</dl>')  # 승률은 안 넣음: 익절이 늘 +6원(약 0.5%)이라 '1% 미만 = 무승부' 기준으로 전부 무승부가 됨
+    undo = ('<p><button type="button" class="sellbtn" data-usd-undo="1">마지막 기록 되돌리기</button></p>' if edit and hist else "")
+    body = (
+        '<p class="note">자동 주문이 없는 수동 스플릿입니다. 토스뱅크에서 환전이 체결되면 그 칸의 버튼을 눌러 체크하세요 '
+        '(이 PC 에서 연 페이지에서만 버튼이 보입니다). 칸마다 매수 환율 +6원에 팝니다. 기존 15칸은 실제 평균 1,351.49원짜리 '
+        '29.58달러를 칸에 나눠 넣은 것이라 칸 평균(1,360원)이 실제보다 약 8원 높습니다.</p>'
+        + undo
+        + '<div class="scroll"><table><thead><tr><th>차수</th><th class="num">매수 환율</th><th class="num">달러</th>'
+          f'<th class="num">매도 환율</th><th>상태</th>{"<th>체크</th>" if edit else ""}</tr></thead>'
+          f'<tbody>{"".join(rows)}</tbody></table></div>'
+        + fold("usd-hist", "체크 기록", f"{len(hist)}건 · 확정 {signed(realized)}원",
+               '<div class="scroll"><table><thead><tr><th>시각</th><th>구분</th><th>차수</th><th class="num">환율</th>'
+               f'<th class="num">달러</th><th class="num">손익</th></tr></thead><tbody>{"".join(hist_rows) or empty_row(6, "아직 체크한 기록 없음")}</tbody></table></div>'))
+    first = str(hist[0]["at"])[:10] if hist else "2026-12-07"
+    acct = {"name": "토스 달러 스플릿 (수동)", "since": first, "base": real_cost, "pnl": realized + real_unreal, "unit": "원",
+            "n": len(sells), "trades": [],
+            "note": f"확정 {signed(realized)} + 평가 {signed(real_unreal)} (환율 {rate:,.1f}원) · 시작 금액 칸은 지금 보유 실제 원가 · 승률 없음 (익절이 늘 +6원)"}
+    return bot_block("usd", "토스 달러 스플릿 (수동)", "토스뱅크 외화통장 원 → 달러 · 6원 간격 · 칸마다 2달러 · +6원 익절 · 손절 없음",
+                     False, summary, body).replace('<span class="pill dry">드라이런 · 주문 안 나감</span>',
+                                                   '<span class="pill dry">수동 · 직접 체크</span>'), "수동", acct
+
+
 # ------------------------------------------------------------------ 페이지
-ICONS = {"toss": "toss_bot.ico", "toss_split": "toss_bot.ico", "kiwoom": "kiwoom_bot.ico", "binance": "binance_bot.ico", "split": "split_bot.ico"}
+ICONS = {"toss": "toss_bot.ico", "toss_split": "toss_bot.ico", "kiwoom": "kiwoom_bot.ico", "binance": "binance_bot.ico", "split": "split_bot.ico", "usd": "toss_bot.ico"}
 
 
 def bot_block(key: str, name: str, desc: str, live: bool, summary: str, body: str) -> str:
@@ -792,7 +974,7 @@ def build(toolbar: str = "", links: bool = False, sell: bool = False) -> str:
     """sell=True 면 토스 보유 종목에 '팔기' 버튼을 넣는다 (status_server 가 이 PC 에서 연 페이지에만 켬)."""
     now = datetime.now().astimezone()
     # 2026-12-02 사용자 요청: 토스 스윙 봇 대신 바이낸스 FVG 봇 (스플릿은 2026-11-18 부터 뺌, toss_section 은 남겨 둠)
-    parts = [binance_section(links), toss_split_section(links), kiwoom_section(links)]
+    parts = [binance_section(links), toss_split_section(links), kiwoom_section(links), usd_section(links, edit=sell)]
     blocks = [accounts_table([p[2] for p in parts])] + [p[0] for p in parts]
     return (
         '<title>봇 매매현황</title>\n'

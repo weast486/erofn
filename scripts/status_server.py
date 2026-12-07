@@ -106,6 +106,14 @@ def render(local: bool = False) -> bytes:
             f'fetch("/sell/toss/"+s.dataset.sell,{{method:"POST",headers:{{"X-Sell-Token":"{SELL_TOKEN}"}}}})'
             '.then(function(r){return r.text();}).then(function(t){alert(t);busy=false;location.reload();})'
             '.catch(function(){alert("서버에 연결하지 못했습니다. 토스 앱에서 확인해 주세요.");busy=false;location.reload();});});'
+            # 토스 달러 스플릿(수동): 체결 체크·되돌리기 → state/usd_split.json 만 고침 (주문 없음)
+            'document.addEventListener("click",function(e){var u=e.target.closest("button[data-usd],button[data-usd-undo]");if(!u||busy)return;'
+            'var url,q;if(u.dataset.usdUndo){url="/usd/undo";q="마지막 체크 기록을 되돌릴까요?";}'
+            'else{url="/usd/fill/"+u.dataset.usd;q=u.dataset.name+" "+u.dataset.amt+"달러를 "+Number(u.dataset.price).toLocaleString()+"원에 "+(u.dataset.held==="1"?"판(매도)":"산(매수)")+" 것으로 체크할까요?";}'
+            'if(!confirm(q))return;busy=true;u.disabled=true;'
+            f'fetch(url,{{method:"POST",headers:{{"X-Sell-Token":"{SELL_TOKEN}"}}}})'
+            '.then(function(r){return r.text();}).then(function(t){alert(t);busy=false;location.reload();})'
+            '.catch(function(){alert("서버에 연결하지 못했습니다.");busy=false;location.reload();});});'
         ) if local else '')
         + '})();</script>')
     page = ('<!doctype html>\n<html lang="ko"><head><meta charset="utf-8">'
@@ -121,7 +129,26 @@ class Handler(BaseHTTPRequestHandler):
         return self.client_address[0] in LOCAL and host in ("localhost", "127.0.0.1", "::1")
 
     def do_POST(self):  # noqa: N802
-        m = re.fullmatch(r"/sell/toss/([0-9A-Z]{6})", self.path.split("?")[0])
+        path = self.path.split("?")[0]
+        u = re.fullmatch(r"/usd/(fill)/(\d{1,3})|/usd/(undo)", path)
+        if u:  # 토스 달러 스플릿(수동) 체결 체크 — 주문 없이 기록 파일만 고침
+            if not (self.is_local() and secrets.compare_digest(self.headers.get("X-Sell-Token") or "", SELL_TOKEN)):
+                self.send_error(403)
+                return
+            with _lock:
+                importlib.reload(make_status_page)
+                msg = (make_status_page.usd_action("undo") if u.group(3)
+                       else make_status_page.usd_action("fill", int(u.group(2))))
+            print(f"{datetime.now():%H:%M:%S} 달러 스플릿 체크: {msg}")
+            data = msg.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        m = re.fullmatch(r"/sell/toss/([0-9A-Z]{6})", path)
         if not m:
             self.send_error(404)
             return

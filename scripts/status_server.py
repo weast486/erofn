@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 import secrets
@@ -87,6 +88,7 @@ def render(local: bool = False) -> bytes:
             f'<span>{AUTO_REFRESH}초마다 자동으로 새로 읽습니다.</span>'
             + (f'<span>{note}</span>' if note else '') + '</div>')
         try:
+            importlib.reload(make_status_page)  # 페이지 코드를 고쳐도 서버를 다시 켜지 않고 바로 반영
             body = make_status_page.build(toolbar, links=True, sell=local)
         except Exception as exc:  # noqa: BLE001
             body = (f'<title>봇 매매현황</title><div style="font-family:sans-serif;padding:24px">'

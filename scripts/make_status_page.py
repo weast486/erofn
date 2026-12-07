@@ -103,6 +103,43 @@ def tone(x: float) -> str:
     return "up" if x > 0 else "down" if x < 0 else "flat"
 
 
+RECENT_DAYS = 30  # '최근 한 달' 승률 기간
+
+
+DRAW_PCT = 1.0  # 2026-12-07 사용자 요청: 수익률 0 ~ +1% 미만은 무승부
+
+
+def win_stats(trades: list[tuple], days: int | None = None) -> dict:
+    """trades = [(날짜 'YYYY-MM-DD', 손익, 수익률%), ...] → 건수·승·무·패·승률(승 ÷ 전체)·손익 합.
+    수익률 0 ~ DRAW_PCT 미만은 무승부, 0 미만은 패. days 를 주면 오늘부터 그 기간만."""
+    if days is not None:
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        trades = [t for t in trades if t[0] >= since]
+    n = len(trades)
+    wins = sum(1 for t in trades if t[2] >= DRAW_PCT)
+    losses = sum(1 for t in trades if t[2] < 0)
+    return {"n": n, "wins": wins, "draws": n - wins - losses, "losses": losses,
+            "rate": wins / n * 100 if n else None, "pnl": sum(t[1] for t in trades)}
+
+
+def wdl(s: dict) -> str:
+    return f'{s["wins"]}승 {s["draws"]}무 {s["losses"]}패'
+
+
+
+def rate_txt(s: dict) -> str:
+    return f'{s["rate"]:.0f}%' if s["rate"] is not None else "-"
+
+
+def win_fact(trades: list[tuple[str, float]], unit: str = "원") -> str:
+    """요약 칸: 전체 승률 + 최근 한 달 승률·손익."""
+    a, r = win_stats(trades), win_stats(trades, RECENT_DAYS)
+    digits = 2 if unit == "USDT" else 0
+    recent = (f'최근 {RECENT_DAYS}일 {rate_txt(r)} ({wdl(r)}) · {signed(r["pnl"], "", digits)}{"" if unit == "USDT" else unit}'
+              if r["n"] else f"최근 {RECENT_DAYS}일 거래 없음")
+    return (f'<div><dt>승률 (전체)</dt><dd>{rate_txt(a)}<small>{wdl(a)} · {esc(recent)}</small></dd></div>')
+
+
 def short_dt(iso: str) -> str:
     try:
         return datetime.fromisoformat(iso).strftime("%m-%d %H:%M")
@@ -160,7 +197,8 @@ def toss_section(links: bool = False, sell: bool = False) -> tuple[str, str, dic
     base = env_num(ROOT / ".env", "TOTAL_BUDGET") or 1_000_000  # 봇에 배정한 금액 (tossbot 기본 100만원)
     first = min((str(x.get("opened_at", ""))[:10] for x in list(history) + list(positions) if x.get("opened_at")), default="")
     acct = {"name": "토스 스윙 봇", "since": first, "base": base, "pnl": realized + unreal, "unit": "원",
-            "n": len(history), "note": f"실현 {signed(realized)} + 보유 평가 {signed(unreal)}"}
+            "n": len(history), "note": f"실현 {signed(realized)} + 보유 평가 {signed(unreal)}",
+            "trades": [(str(h.get("closed_at", ""))[:10], (float(h["exit_price"]) - float(h["entry_price"])) * int(h.get("quantity", 0)), float(h.get("return_pct") or 0)) for h in history]}
 
     reasons = {"STOP_LOSS": "손절", "TAKE_PROFIT": "익절", "RSI_EXIT": "RSI 매도", "MAX_HOLD": "보유 기간 끝", "MANUAL": "직접 매도"}
     hist_rows = [
@@ -180,6 +218,7 @@ def toss_section(links: bool = False, sell: bool = False) -> tuple[str, str, dic
         f'<div><dt>보유</dt><dd>{len(positions)}종목<small>최대 {int(snap.get("num_stocks") or 10)}</small></dd></div>'
         f'<div><dt>평가손익</dt><dd class="{tone(unreal)}">{signed(unreal)}원<small>{signed(unreal_pct, "%", 2)}</small></dd></div>'
         f'<div><dt>실현손익</dt><dd class="{tone(realized)}">{signed(realized)}원<small>끝난 거래 {len(history)}건</small></dd></div>'
+        + win_fact(acct["trades"])
         + ret_fact(realized + unreal, base, f"시작 {won(base)}원 대비 · 실현+평가")
         + '</dl>')
     body = (
@@ -232,7 +271,7 @@ def kiwoom_section(links: bool = False) -> tuple[str, str, dict]:
         f'<td>{esc(KW_STATUS.get(c.get("status"), c.get("status", "")))}</td></tr>'
         for c in latest.get("candidates", [])]
 
-    trade_rows, total_pnl, n_trades = [], 0.0, 0
+    trade_rows, total_pnl, n_trades, wl = [], 0.0, 0, []
     for s in reversed(states):
         d = s.get("date", "")
         for t in s.get("trades", []):
@@ -243,6 +282,8 @@ def kiwoom_section(links: bool = False) -> tuple[str, str, dict]:
             ret = (exit_px / entry - 1) * 100 if entry and exit_px else 0.0
             pnl = (exit_px - entry) * qty if exit_px else 0.0
             total_pnl += pnl
+            if exit_px:
+                wl.append((f"{d[:4]}-{d[4:6]}-{d[6:]}", pnl, ret))
             trade_rows.append(
                 f'<tr><td class="num">{d[4:6]}-{d[6:]}</td><th scope="row">{chart_link(links, "/chart/kiwoom/%s/%s" % (t["code"], d), esc(t["name"]))}<small>{esc(t["code"])}</small></th>'
                 f'<td class="num">{qty}</td><td class="num">{won(entry)}</td>'
@@ -251,42 +292,21 @@ def kiwoom_section(links: bool = False) -> tuple[str, str, dict]:
                 f'<td class="num {tone(pnl)}">{signed(pnl) if exit_px else "-"}</td>'
                 f'<td>{esc(t.get("exit_reason") or KW_TRADE.get(t.get("status"), ""))}</td></tr>')
 
-    # ETF 오버나이트 내역 (kiwoombot/overnight.py 가 남기는 etf_trades.json)
-    etf_rows, etf_pnl, n_etf = [], 0.0, 0
-    etf_state = {"ordered": "매수 주문", "held": "보유 중", "selling": "매도 주문", "closed": "끝"}
-    for t in reversed(read_json(ROOT / "state_kiwoom" / "etf_trades.json") or []):
-        if t.get("status") == "unfilled":
-            continue
-        qty, buy, sell = int(t.get("qty") or 0), float(t.get("buy_price") or 0), float(t.get("sell_price") or 0)
-        done = t.get("status") == "closed" and buy and sell
-        pnl = (sell - buy) * qty if done else 0.0
-        ret = (sell / buy - 1) * 100 if done else 0.0
-        if done:
-            n_etf += 1
-            etf_pnl += pnl
-        bd, sd = str(t.get("buy_day") or ""), str(t.get("sell_day") or "")
-        etf_rows.append(
-            f'<tr><td class="num">{bd[4:6] + "-" + bd[6:] if bd else "-"}</td><td class="num">{sd[4:6] + "-" + sd[6:] if sd else "-"}</td>'
-            f'<th scope="row">코스닥150 ETF<small>{esc(t.get("code", ""))}</small></th>'
-            f'<td class="num">{qty}</td><td class="num">{won(buy) if buy else "-"}</td><td class="num">{won(sell) if sell else "-"}</td>'
-            f'<td class="num {tone(ret)}">{signed(ret, "%", 2) if done else "-"}</td>'
-            f'<td class="num {tone(pnl)}">{signed(pnl) if done else "-"}</td>'
-            f'<td>{esc(etf_state.get(t.get("status"), t.get("status", "")))}</td></tr>')
+    # 2026-12-07 사용자 요청: ETF 오버나이트(10-15 부터 꺼 둠)는 페이지에서 뺌 — 손익·승률은 단타만
 
     equity = float(latest.get("equity") or 0)
-    both = total_pnl + etf_pnl
+    both = total_pnl
     first = next((s for s in states if float(s.get("equity") or 0) > 0), {})
     base = float(first.get("equity") or 0)  # 기록이 시작된 날의 평가금액
     fd = first.get("date", "")
     acct = {"name": "키움 단타 봇", "since": f"{fd[:4]}-{fd[4:6]}-{fd[6:]}" if len(fd) == 8 else "", "base": base,
-            "pnl": both, "unit": "원", "n": n_trades + n_etf, "note": f"단타 {signed(total_pnl)} + ETF {signed(etf_pnl)}"}
+            "pnl": both, "unit": "원", "n": n_trades, "note": "단타만 (ETF 오버나이트 제외)", "trades": wl}
     summary = (
         f'<dl class="facts">'
         f'<div><dt>평가금액</dt><dd>{won(equity) + "원" if equity else "-"}<small>{esc(day_txt)} 기준</small></dd></div>'
         f'<div><dt>주문가능금액</dt><dd>{orderable.group(2) + "원" if orderable else "-"}<small>{esc(orderable.group(1)) + " 봇이 조회" if orderable else "조회 기록 없음"}</small></dd></div>'
-        f'<div><dt>단타 손익</dt><dd class="{tone(total_pnl)}">{signed(total_pnl)}원<small>{n_trades}건 · 기록 {len(states)}일</small></dd></div>'
-        f'<div><dt>ETF 오버나이트 손익</dt><dd class="{tone(etf_pnl)}">{signed(etf_pnl)}원<small>끝난 거래 {n_etf}건</small></dd></div>'
-        f'<div><dt>합계 손익</dt><dd class="{tone(both)}">{signed(both)}원<small>수수료·세금 전</small></dd></div>'
+        f'<div><dt>단타 손익</dt><dd class="{tone(total_pnl)}">{signed(total_pnl)}원<small>{n_trades}건 · 기록 {len(states)}일 · 수수료·세금 전</small></dd></div>'
+        + win_fact(wl)
         + ret_fact(both, base, f"시작 {won(base)}원 대비" if base else "시작 금액 기록 없음")
         + '</dl>')
     body = (
@@ -297,20 +317,15 @@ def kiwoom_section(links: bool = False) -> tuple[str, str, dict]:
         + fold("kiwoom-day", "단타 거래 내역", f"{n_trades}건 · {signed(total_pnl)}원",
                f'<div class="scroll"><table><thead><tr><th class="num">날짜</th><th>종목</th><th class="num">수량</th>'
                f'<th class="num">매수가</th><th class="num">매도가</th><th class="num">수익률</th><th class="num">손익</th><th>상태</th></tr></thead>'
-               f'<tbody>{"".join(trade_rows) or empty_row(8, "아직 거래 없음")}</tbody></table></div>')
-        + fold("kiwoom-etf", "ETF 오버나이트 내역", f"끝난 거래 {n_etf}건 · {signed(etf_pnl)}원",
-               f'<p class="note">장 마감 동시호가에 사서 다음 거래일 장 시작 동시호가에 팝니다. '
-               f'매수가는 계좌의 평균 매입가(없으면 그날 종가), 매도가는 매도일 시가입니다.</p>'
-               f'<div class="scroll"><table><thead><tr><th class="num">매수일</th><th class="num">매도일</th><th>종목</th><th class="num">수량</th>'
-               f'<th class="num">매수가</th><th class="num">매도가</th><th class="num">수익률</th><th class="num">손익</th><th>상태</th></tr></thead>'
-               f'<tbody>{"".join(etf_rows) or empty_row(9, "아직 거래 없음")}</tbody></table></div>'))
-    return bot_block("kiwoom", "키움 단타 봇", "국내 주식 · 전일 +20% 종목 종가 재돌파 · 9:05 까지 매수, 12시 정리 + ETF 오버나이트",
+               f'<tbody>{"".join(trade_rows) or empty_row(8, "아직 거래 없음")}</tbody></table></div>'))
+    return bot_block("kiwoom", "키움 단타 봇", "국내 주식 · 전일 +20% 종목 종가 재돌파 · 9:05 까지 매수, 12시 정리",
                      live, summary, body), ("실전" if live else "드라이런"), acct
 
 
 # ------------------------------------------------------------------ 바이낸스
 BN_REASON = {"target": "익절", "stop": "손절", "time": "시간 정리", "night": "종가 매매 · 장 시작 정리", "night_stop": "종가 매매 · 손절"}
 BN_PHASE = {"new": "준비 중", "watch": "신호 감시 중", "position": "보유 중", "done": "끝"}
+BN_SINCE = "2026-11-27"  # 2026-12-02 사용자 요청: 이날(증거금 100달러 x 3배로 바꾼 날)부터의 기록만 보여 줌
 
 
 def binance_section(links: bool = False) -> tuple[str, str, dict]:
@@ -336,7 +351,7 @@ def binance_section(links: bool = False) -> tuple[str, str, dict]:
         f'<li><span class="b-name">{esc(sym)}</span><span class="b-track"><span class="b-fill" style="width:{v / peak * 100:.1f}%"></span></span>'
         f'<span class="b-val">{v:,.0f}M</span></li>' for sym, v in top)
 
-    days = sorted(sdir.glob("day_*.json"))
+    days = [d for d in sorted(sdir.glob("day_*.json")) if d.stem[4:] >= BN_SINCE]
     latest = read_json(days[-1]) if days else None
     open_rows = []
     if latest:
@@ -359,7 +374,7 @@ def binance_section(links: bool = False) -> tuple[str, str, dict]:
     trade_rows, total, n = [], 0.0, 0
     try:
         with open(sdir / "trades.csv", newline="", encoding="utf-8") as fh:
-            trades = list(csv.DictReader(fh))
+            trades = [t for t in csv.DictReader(fh) if t.get("day", "") >= BN_SINCE]
     except OSError:
         trades = []
     for t in reversed(trades):
@@ -379,25 +394,22 @@ def binance_section(links: bool = False) -> tuple[str, str, dict]:
             f'<td class="num {tone(pnl)}">{signed(pnl, "", 2)}</td><td>{esc(BN_REASON.get(t.get("reason"), t.get("reason", "")))}</td></tr>')
 
     phase = BN_PHASE.get((latest or {}).get("phase"), "첫 실행 대기")
-    # 봇이 평가금액을 기록하지 않아, 첫 낮 거래의 주문 금액(= 평가금액 x 배율)에서 시작 금액을 거꾸로 계산
-    lev = env_num(ROOT / ".env.binance", "BN_LEVERAGE") or 5
-    base = 0.0
-    for t in trades:
-        if not str(t.get("reason", "")).startswith("night"):
-            try:
-                base = float(t["qty"]) * float(t["entry"]) / lev
-            except (KeyError, ValueError):
-                base = 0.0
-            break
-    acct = {"name": "바이낸스 봇", "since": trades[0].get("day", "") if trades else "", "base": base, "pnl": total,
-            "unit": "USDT", "n": n, "note": "시작 금액은 첫 거래 주문 금액 ÷ 배율로 추정"}
+    margin = env_num(ROOT / ".env.binance", "BN_MAX_MARGIN") or 0
+    lev_now = env_num(ROOT / ".env.binance", "BN_LEVERAGE") or 5
+    size = f"증거금 최대 {margin:g}달러 x {lev_now:g}배" if margin else f"평가금액 x {lev_now:g}배"
+    # 11-27 부터는 종목마다 증거금 100달러(상한) 고정이라 그 금액을 시작 금액으로 봄
+    base = margin
+    acct = {"name": "바이낸스 FVG 봇", "since": BN_SINCE, "base": base, "pnl": total,
+            "unit": "USDT", "n": n, "note": f"{BN_SINCE} 부터 · 시작 금액 = 종목당 증거금 {margin:g}달러",
+            "trades": [(t.get("day", ""), float(t.get("pnl") or 0), float(t.get("ret_pct") or 0)) for t in trades]}
     summary = (
         f'<dl class="facts">'
         f'<div><dt>오늘 상태</dt><dd>{esc(phase)}<small>{esc((latest or {}).get("day", "기록 없음"))}</small></dd></div>'
-        f'<div><dt>보유 포지션</dt><dd>{len(open_rows)}개<small>낮 2종목 + 종가 2종목</small></dd></div>'
-        f'<div><dt>거래</dt><dd>{n}건<small>기록 {len(days)}일</small></dd></div>'
+        f'<div><dt>보유 포지션</dt><dd>{len(open_rows)}개<small>하루 최대 2종목</small></dd></div>'
+        f'<div><dt>거래</dt><dd>{n}건<small>{BN_SINCE[5:]} 부터 · 기록 {len(days)}일</small></dd></div>'
         f'<div><dt>손익 (USDT)</dt><dd class="{tone(total)}">{signed(total, "", 2)}<small>수수료 전</small></dd></div>'
-        + ret_fact(total, base, f"시작 약 {base:,.0f} USDT 대비 (첫 거래로 추정)" if base else "시작 금액 기록 없음")
+        + win_fact(acct["trades"], "USDT")
+        + ret_fact(total, base, f"종목당 증거금 {base:g} USDT 대비" if base else "시작 금액 기록 없음")
         + '</dl>')
     body = (
         (f'<p class="note">{esc(mode_line)}</p>' if mode_line else "")
@@ -411,7 +423,7 @@ def binance_section(links: bool = False) -> tuple[str, str, dict]:
                f'<div class="scroll"><table><thead><tr><th class="num">날짜</th><th>종목</th><th>방향</th>'
                f'<th class="num">수량</th><th class="num">진입가</th><th class="num">청산가</th><th class="num">수익률</th>'
                f'<th class="num">손익</th><th>사유</th></tr></thead><tbody>{"".join(trade_rows) or empty_row(9, "아직 거래 없음")}</tbody></table></div>'))
-    return bot_block("binance", "바이낸스 봇", "미국 주식 선물 · 낮: 첫 5분봉 + 1분봉 FVG 5배 x 2종목 · 밤: 급락 종목 종가 매수 1배 x 2종목",
+    return bot_block("binance", "바이낸스 FVG 봇", f"미국 주식 선물 · 첫 5분봉 + 1분봉 FVG · 하루 2종목 · {size} · 15:20 정리",
                      live, summary, body), ("실전" if live else "드라이런"), acct
 
 
@@ -602,6 +614,12 @@ def toss_split_section(links: bool = False) -> tuple[str, str, dict]:
         f'<td><small>{esc(h.get("note", ""))}</small></td></tr>' for h in reversed(hist)]
     n_sell = sum(1 for h in hist if h["side"] == "SELL")
 
+    split_wl = []  # 수익률 = 손익 ÷ 매수 원가 (매도가 x 수량 - 손익)
+    for h in hist:
+        if h["side"] == "SELL":
+            pl = float(h.get("pnl") or 0)
+            buy = float(h["price"]) * int(h.get("qty") or 0) - pl
+            split_wl.append((str(h["at"])[:10], pl, pl / buy * 100 if buy > 0 else 0.0))
     if st.get("paused"):
         now_txt, now_sub = "멈춤", st["paused"]
     else:
@@ -615,7 +633,8 @@ def toss_split_section(links: bool = False) -> tuple[str, str, dict]:
         f'<div><dt>평가손익</dt><dd class="{tone(unreal)}">{signed(unreal)}원<small>{signed(unreal / cost * 100 if cost else 0, "%", 2)}</small></dd></div>'
         f'<div><dt>확정 수익</dt><dd class="{tone(realized)}">{signed(realized)}원<small>익절 {n_sell}번</small></dd></div>'
         f'<div><dt>합계</dt><dd class="{tone(total)}">{signed(total)}원<small>확정 + 평가</small></dd></div>'
-        '</dl>')
+        + win_fact(split_wl)
+        + '</dl>')
     where = (f'다음 매수 {nxt["level"]}차 {won(nxt["price"])}원' if nxt else "모든 차수 보유") + (
         f' · 가장 아래 보유 {low["level"]}차 익절가 {won(tp_price(low))}원' if low else "")
     body = (
@@ -634,7 +653,8 @@ def toss_split_section(links: bool = False) -> tuple[str, str, dict]:
                '<div class="scroll"><table><thead><tr><th>시각</th><th>구분</th><th class="num">차수</th><th class="num">수량</th>'
                f'<th class="num">가격</th><th class="num">손익</th><th>메모</th></tr></thead><tbody>{"".join(trade_rows) or empty_row(7, "아직 없음")}</tbody></table></div>'))
     acct = {"name": "토스 스플릿 (229200)", "since": str(hist[0]["at"])[:10] if hist else "", "base": cost, "pnl": total,
-            "unit": "원", "n": n_sell, "note": f"확정 {signed(realized)} + 평가 {signed(unreal)} · 시작 금액 칸은 지금 보유 원가"}
+            "unit": "원", "n": n_sell, "note": f"확정 {signed(realized)} + 평가 {signed(unreal)} · 시작 금액 칸은 지금 보유 원가",
+            "trades": split_wl}
     return bot_block("toss_split", "토스 스플릿 봇", f"KODEX 코스닥150({sym}) · 차수마다 2만원어치 · 9차부터 {gap}원 간격 · 손절 없음",
                      live, summary, body), ("실전" if live else "드라이런"), acct
 
@@ -695,6 +715,7 @@ th,td{padding:9px 12px;text-align:left;white-space:nowrap;border-bottom:1px soli
 tbody tr:last-child th,tbody tr:last-child td{border-bottom:0}
 thead th{background:var(--soft);color:var(--muted);font-size:12.5px;font-weight:500}
 tbody th{font-weight:600}
+td.num small{display:block;font-size:11.5px;color:var(--muted)}
 tbody th small{display:block;font-family:var(--mono);font-size:11.5px;font-weight:400;color:var(--muted)}
 .num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
 thead .num{font-family:var(--font)}
@@ -747,22 +768,31 @@ def accounts_table(accts: list[dict]) -> str:
         usd = a["unit"] == "USDT"
         base_txt = (f'{a["base"]:,.2f}' if usd else won(a["base"])) + " " + a["unit"] if a["base"] else "-"
         ret = a["pnl"] / a["base"] * 100 if a["base"] else None
+        tr = a.get("trades") or []
+        wa, wr = win_stats(tr), win_stats(tr, RECENT_DAYS)
+        dg = 2 if usd else 0
         rows.append(
             f'<tr><th scope="row">{esc(a["name"])}<small>{esc(a["since"] or "-")} 부터 · 끝난 거래 {a["n"]}건</small></th>'
             f'<td class="num">{base_txt}</td>'
             f'<td class="num {tone(a["pnl"])}">{signed(a["pnl"], "", 2 if usd else 0)} {a["unit"]}</td>'
             f'<td class="num {tone(ret or 0)}"><b>{signed(ret, "%", 2) if ret is not None else "-"}</b></td>'
+            f'<td class="num">{rate_txt(wa)}<small>{wdl(wa)}</small></td>'
+            f'<td class="num">{rate_txt(wr)}<small>{wdl(wr)}</small></td>'
+            f'<td class="num {tone(wr["pnl"])}">{signed(wr["pnl"], "", dg) + " " + a["unit"] if wr["n"] else "-"}</td>'
             f'<td><small>{esc(a["note"])}</small></td></tr>')
     return ('<h2 class="sum-h">계좌별 수익률</h2>'
-            '<p class="note">수익률 = 손익 ÷ 시작 금액. 손익은 수수료·세금을 빼기 전 값이고, 중간에 넣거나 뺀 돈은 반영하지 않습니다.</p>'
+            '<p class="note">수익률 = 손익 ÷ 시작 금액. 손익은 수수료·세금을 빼기 전 값이고, 중간에 넣거나 뺀 돈은 반영하지 않습니다. '
+            f'승률 = 끝난 거래 중 +{DRAW_PCT:g}% 이상 이익으로 끝난 비율(승 ÷ 전체), 0 ~ +{DRAW_PCT:g}% 미만은 무승부, 손실은 패. 최근 {RECENT_DAYS}일은 오늘부터 {RECENT_DAYS}일 안에 끝난 거래만.</p>'
             '<div class="scroll"><table><thead><tr><th>계좌</th><th class="num">시작 금액</th><th class="num">손익</th>'
-            f'<th class="num">수익률</th><th>내용</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+            f'<th class="num">수익률</th><th class="num">승률 전체</th><th class="num">승률 최근 {RECENT_DAYS}일</th>'
+            f'<th class="num">최근 {RECENT_DAYS}일 손익</th><th>내용</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
 
 
 def build(toolbar: str = "", links: bool = False, sell: bool = False) -> str:
     """sell=True 면 토스 보유 종목에 '팔기' 버튼을 넣는다 (status_server 가 이 PC 에서 연 페이지에만 켬)."""
     now = datetime.now().astimezone()
-    parts = [toss_section(links, sell), toss_split_section(links), kiwoom_section(links)]  # 바이낸스 매매·스플릿은 2026-11-18 사용자 요청으로 뺌
+    # 2026-12-02 사용자 요청: 토스 스윙 봇 대신 바이낸스 FVG 봇 (스플릿은 2026-11-18 부터 뺌, toss_section 은 남겨 둠)
+    parts = [binance_section(links), toss_split_section(links), kiwoom_section(links)]
     blocks = [accounts_table([p[2] for p in parts])] + [p[0] for p in parts]
     return (
         '<title>봇 매매현황</title>\n'
